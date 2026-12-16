@@ -13,22 +13,19 @@ st.write(
 JENIS_PROMO = ["Diskon (%)", "Potongan (Rp)/item"]
 
 
-# --- FUNGSI BANTU ---
 def rupiah(angka: float) -> str:
-    """Format angka ke gaya Indonesia: Rp 1.250.000"""
     return f"Rp {angka:,.0f}".replace(",", ".")
 
 
-def hitung_potongan_item(harga_satuan: float, qty: int, jenis: str, nilai: float, maks_potongan: float) -> float:
-    """Total potongan untuk satu baris barang (batas maks berlaku per barang, tidak melebihi subtotal)."""
-    subtotal = harga_satuan * qty
+def hitung_potongan_item(harga_satuan: float, jumlah: int, jenis: str, nilai: float, maks_potongan: float) -> float:
+    subtotal = harga_satuan * jumlah
     if subtotal <= 0 or nilai <= 0:
         return 0.0
 
     if jenis == "Diskon (%)":
         potongan = subtotal * (min(nilai, 100.0) / 100.0)
-    else:  # Potongan (Rp) per item
-        potongan = nilai * qty
+    else:
+        potongan = nilai * jumlah
 
     if maks_potongan > 0:
         potongan = min(potongan, maks_potongan)
@@ -37,13 +34,12 @@ def hitung_potongan_item(harga_satuan: float, qty: int, jenis: str, nilai: float
 
 
 def hitung_promo(items: list, jenis: str, nilai: float, maks: float) -> dict:
-    """Hitung ringkasan satu promo untuk seluruh barang."""
     subtotal = potongan = tanpa_batas = 0.0
     terbatas = 0
     for it in items:
-        subtotal += it["harga"] * it["qty"]
-        pot = hitung_potongan_item(it["harga"], it["qty"], jenis, nilai, maks)
-        pot_bebas = hitung_potongan_item(it["harga"], it["qty"], jenis, nilai, 0.0)
+        subtotal += it["harga"] * it["jumlah"]
+        pot = hitung_potongan_item(it["harga"], it["jumlah"], jenis, nilai, maks)
+        pot_bebas = hitung_potongan_item(it["harga"], it["jumlah"], jenis, nilai, 0.0)
         potongan += pot
         tanpa_batas += pot_bebas
         if pot_bebas - pot > 0.5:
@@ -57,26 +53,24 @@ def hitung_promo(items: list, jenis: str, nilai: float, maks: float) -> dict:
     }
 
 
-# --- INISIALISASI DAFTAR BARANG ---
 if "daftar_barang" not in st.session_state:
     st.session_state.daftar_barang = [
-        {"id": 1, "nama": "Kopi Arabika 500g", "harga": 120000.0, "qty": 1},
-        {"id": 2, "nama": "Tumbler Stainless", "harga": 85000.0, "qty": 2},
-        {"id": 3, "nama": "Headset Gaming", "harga": 450000.0, "qty": 1},
+        {"id": 1, "nama": "Kopi Arabika 500g", "harga": 120000.0, "jumlah": 1},
+        {"id": 2, "nama": "Tumbler Stainless", "harga": 85000.0, "jumlah": 2},
+        {"id": 3, "nama": "Headset Gaming", "harga": 450000.0, "jumlah": 1},
     ]
 if "next_id" not in st.session_state:
     st.session_state.next_id = 4
 
 
-# --- FORM TAMBAH BARANG ---
 with st.expander("➕ Tambah Barang ke Daftar", expanded=False):
-    c_nama, c_harga, c_qty, c_btn = st.columns([3, 2, 1, 1.5])
+    c_nama, c_harga, c_jumlah, c_btn = st.columns([3, 2, 1, 1.5])
     with c_nama:
         nama_baru = st.text_input("Nama barang", placeholder="Contoh: Keyboard Mechanical")
     with c_harga:
         harga_baru = st.number_input("Harga satuan (Rp)", min_value=0, value=150000, step=5000)
-    with c_qty:
-        qty_baru = st.number_input("Jumlah", min_value=1, value=1, step=1)
+    with c_jumlah:
+        jumlah_baru = st.number_input("Jumlah", min_value=1, value=1, step=1)
     with c_btn:
         st.write("")
         st.write("")
@@ -87,7 +81,7 @@ with st.expander("➕ Tambah Barang ke Daftar", expanded=False):
                         "id": st.session_state.next_id,
                         "nama": nama_baru.strip(),
                         "harga": float(harga_baru),
-                        "qty": int(qty_baru),
+                        "jumlah": int(jumlah_baru),
                     }
                 )
                 st.session_state.next_id += 1
@@ -96,7 +90,6 @@ with st.expander("➕ Tambah Barang ke Daftar", expanded=False):
                 st.warning("Isi nama barang terlebih dahulu.")
 
 
-# --- KELOLA DAFTAR BARANG ---
 st.subheader("📦 Daftar Belanja")
 
 if not st.session_state.daftar_barang:
@@ -118,17 +111,17 @@ for idx, item in enumerate(st.session_state.daftar_barang):
             "Harga", min_value=0.0, value=float(item["harga"]), step=5000.0, key=f"harga_{item['id']}", label_visibility="collapsed"
         )
     with k3:
-        qty_edit = st.number_input(
-            "Qty", min_value=1, value=int(item["qty"]), step=1, key=f"qty_{item['id']}", label_visibility="collapsed"
+        jumlah_edit = st.number_input(
+            "Jumlah", min_value=1, value=int(item["jumlah"]), step=1, key=f"jumlah_{item['id']}", label_visibility="collapsed"
         )
     with k4:
-        st.markdown(f"**{rupiah(harga_edit * qty_edit)}**")
+        st.markdown(f"**{rupiah(harga_edit * jumlah_edit)}**")
     with k5:
         if st.button("🗑️", key=f"hapus_{item['id']}", help="Hapus barang"):
             st.session_state.daftar_barang.pop(idx)
             st.rerun()
 
-    st.session_state.daftar_barang[idx].update({"nama": nama_edit, "harga": harga_edit, "qty": qty_edit})
+    st.session_state.daftar_barang[idx].update({"nama": nama_edit, "harga": harga_edit, "jumlah": jumlah_edit})
 
 if st.button("Kosongkan Semua Barang"):
     st.session_state.daftar_barang = []
@@ -137,7 +130,6 @@ if st.button("Kosongkan Semua Barang"):
 st.divider()
 
 
-# --- PENGATURAN PROMO A & B ---
 st.subheader("⚙️ Atur Promo A dan Promo B")
 kol_a, kol_b = st.columns(2)
 
@@ -158,21 +150,20 @@ with kol_b:
         st.warning("Diskon di atas 100% dianggap 100%.")
 
 
-# --- KALKULASI UTAMA ---
 items = st.session_state.daftar_barang
 A = hitung_promo(items, jenis_a, nilai_a, maks_a)
 B = hitung_promo(items, jenis_b, nilai_b, maks_b)
 
 rows = []
 for it in items:
-    sub = it["harga"] * it["qty"]
-    pot_a = hitung_potongan_item(it["harga"], it["qty"], jenis_a, nilai_a, maks_a)
-    pot_b = hitung_potongan_item(it["harga"], it["qty"], jenis_b, nilai_b, maks_b)
+    sub = it["harga"] * it["jumlah"]
+    pot_a = hitung_potongan_item(it["harga"], it["jumlah"], jenis_a, nilai_a, maks_a)
+    pot_b = hitung_potongan_item(it["harga"], it["jumlah"], jenis_b, nilai_b, maks_b)
     rows.append(
         {
             "Barang": it["nama"],
             "Harga Satuan": rupiah(it["harga"]),
-            "Qty": it["qty"],
+            "Jumlah": it["jumlah"],
             "Subtotal": rupiah(sub),
             "Potongan A": rupiah(pot_a),
             "Net A": rupiah(sub - pot_a),
@@ -184,7 +175,6 @@ for it in items:
 st.divider()
 
 
-# --- RINGKASAN & KESIMPULAN ---
 st.subheader("📊 Hasil Perbandingan")
 m1, m2, m3 = st.columns(3)
 m1.metric("Subtotal Belanja", rupiah(A["subtotal"]))
@@ -199,7 +189,6 @@ else:
     kalah = "B" if menang == "A" else "A"
     st.success(f"✅ **Promo {menang} lebih hemat {rupiah(abs(selisih_total))}.**")
 
-    # --- PENJELASAN OTOMATIS ---
     data = {"A": A, "B": B}
     alasan = [
         f"Promo {menang} memberi potongan {rupiah(data[menang]['potongan'])}, "
@@ -219,7 +208,6 @@ else:
         st.markdown(f"- {teks}")
 
 
-# --- TABEL RINCIAN & EKSPOR CSV ---
 st.subheader("🧾 Rincian Per Barang")
 df_rincian = pd.DataFrame(rows)
 st.dataframe(df_rincian, use_container_width=True, hide_index=True)
