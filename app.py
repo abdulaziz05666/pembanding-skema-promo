@@ -1,221 +1,222 @@
+import sqlite3
+from contextlib import closing
+
+import numpy as np
 import pandas as pd
 import streamlit as st
-
-st.set_page_config(page_title="Pembanding Skema Promo", layout="wide")
-
-st.title("🏷️ Pembanding Skema Promo")
-st.write(
-    "Bayangkan kalian punya dua voucher tetapi hanya boleh memakai satu. "
-    "Masukkan daftar belanja, atur Promo A dan Promo B (termasuk batas potongan maksimal), "
-    "lalu lihat promo mana yang membuat total bayar lebih murah dan **kenapa**."
-)
-
-JENIS_PROMO = ["Diskon (%)", "Potongan (Rp)/item"]
+from scipy.optimize import brentq
 
 
-def rupiah(angka: float) -> str:
+def rupiah(angka):
     return f"Rp {angka:,.0f}".replace(",", ".")
 
 
-def hitung_potongan_item(harga_satuan: float, jumlah: int, jenis: str, nilai: float, maks_potongan: float) -> float:
-    subtotal = harga_satuan * jumlah
-    if subtotal <= 0 or nilai <= 0:
-        return 0.0
+class Database:
+    """SQLite: tabel daftar (1) -> barang (banyak) dan riwayat (banyak)."""
 
-    if jenis == "Diskon (%)":
-        potongan = subtotal * (min(nilai, 100.0) / 100.0)
-    else:
-        potongan = nilai * jumlah
+    def __init__(self, path="promo.db"):
+        self.path = path
+        with closing(sqlite3.connect(path)) as con:
+            con.executescript("""
+                CREATE TABLE IF NOT EXISTS daftar(
+                    id INTEGER PRIMARY KEY, nama TEXT NOT NULL UNIQUE);
+                CREATE TABLE IF NOT EXISTS barang(
+                    id INTEGER PRIMARY KEY,
+                    daftar_id INTEGER NOT NULL REFERENCES daftar(id) ON DELETE CASCADE,
+                    nama TEXT NOT NULL, harga REAL CHECK(harga >= 0),
+                    jumlah INTEGER CHECK(jumlah >= 1));
+                CREATE TABLE IF NOT EXISTS riwayat(
+                    id INTEGER PRIMARY KEY,
+                    daftar_id INTEGER NOT NULL REFERENCES daftar(id) ON DELETE CASCADE,
+                    waktu TEXT DEFAULT (datetime('now','localtime')),
+                    total_a REAL, total_b REAL, hasil TEXT);
+            """)
+        if self.baca("SELECT * FROM daftar").empty:
+            i = self.jalankan("INSERT INTO daftar(nama) VALUES(?)", ("Belanja Contoh",))
+            self.simpan_barang(i, pd.DataFrame(
+                [("Kopi Arabika 500g", 120000, 1), ("Tumbler Stainless", 85000, 2),
+                 ("Headset Gaming", 450000, 1)], columns=["nama", "harga", "jumlah"]))
 
-    if maks_potongan > 0:
-        potongan = min(potongan, maks_potongan)
+    def _connect(self):
+        con = sqlite3.connect(self.path)
+        con.execute("PRAGMA foreign_keys = ON")
+        return con
 
-    return min(potongan, subtotal)
+    def baca(self, sql, params=()):
+        with closing(self._connect()) as con:
+            return pd.read_sql_query(sql, con, params=params)
 
+    def jalankan(self, sql, params=()):
+        with closing(self._connect()) as con, con:
+            return con.execute(sql, params).lastrowid
 
-def hitung_promo(items: list, jenis: str, nilai: float, maks: float) -> dict:
-    subtotal = potongan = tanpa_batas = 0.0
-    terbatas = 0
-    for it in items:
-        subtotal += it["harga"] * it["jumlah"]
-        pot = hitung_potongan_item(it["harga"], it["jumlah"], jenis, nilai, maks)
-        pot_bebas = hitung_potongan_item(it["harga"], it["jumlah"], jenis, nilai, 0.0)
-        potongan += pot
-        tanpa_batas += pot_bebas
-        if pot_bebas - pot > 0.5:
-            terbatas += 1
-    return {
-        "subtotal": subtotal,
-        "potongan": potongan,
-        "potongan_tanpa_batas": tanpa_batas,
-        "jumlah_terbatas": terbatas,
-        "total": subtotal - potongan,
-    }
-
-
-if "daftar_barang" not in st.session_state:
-    st.session_state.daftar_barang = [
-        {"id": 1, "nama": "Kopi Arabika 500g", "harga": 120000.0, "jumlah": 1},
-        {"id": 2, "nama": "Tumbler Stainless", "harga": 85000.0, "jumlah": 2},
-        {"id": 3, "nama": "Headset Gaming", "harga": 450000.0, "jumlah": 1},
-    ]
-if "next_id" not in st.session_state:
-    st.session_state.next_id = 4
-
-
-with st.expander("➕ Tambah Barang ke Daftar", expanded=False):
-    c_nama, c_harga, c_jumlah, c_btn = st.columns([3, 2, 1, 1.5])
-    with c_nama:
-        nama_baru = st.text_input("Nama barang", placeholder="Contoh: Keyboard Mechanical")
-    with c_harga:
-        harga_baru = st.number_input("Harga satuan (Rp)", min_value=0, value=150000, step=5000)
-    with c_jumlah:
-        jumlah_baru = st.number_input("Jumlah", min_value=1, value=1, step=1)
-    with c_btn:
-        st.write("")
-        st.write("")
-        if st.button("Tambah", use_container_width=True, type="primary"):
-            if nama_baru.strip():
-                st.session_state.daftar_barang.append(
-                    {
-                        "id": st.session_state.next_id,
-                        "nama": nama_baru.strip(),
-                        "harga": float(harga_baru),
-                        "jumlah": int(jumlah_baru),
-                    }
-                )
-                st.session_state.next_id += 1
-                st.rerun()
-            else:
-                st.warning("Isi nama barang terlebih dahulu.")
+    def simpan_barang(self, daftar_id, df):
+        data = [(daftar_id, str(r.nama), float(r.harga), int(r.jumlah)) for r in df.itertuples()]
+        with closing(self._connect()) as con, con:
+            con.execute("DELETE FROM barang WHERE daftar_id=?", (daftar_id,))
+            con.executemany("INSERT INTO barang(daftar_id,nama,harga,jumlah) VALUES(?,?,?,?)", data)
 
 
-st.subheader("📦 Daftar Belanja")
+class Promo:
+    """Kelas induk. Turunan hanya mengganti rumus potongan_awal."""
 
-if not st.session_state.daftar_barang:
-    st.info("Belum ada barang di daftar. Tambahkan barang di atas untuk mulai membandingkan.")
+    def __init__(self, nilai, maks=0.0):
+        self.nilai, self.maks = nilai, maks
+
+    def potongan_awal(self, harga, jumlah, nilai):
+        raise NotImplementedError
+
+    def potongan(self, harga, jumlah, nilai=None, pakai_batas=True):
+        nilai = self.nilai if nilai is None else nilai
+        pot = self.potongan_awal(harga, jumlah, nilai)
+        if pakai_batas and self.maks > 0:
+            pot = np.minimum(pot, self.maks)
+        return np.minimum(pot, harga * jumlah)
+
+
+class PromoDiskon(Promo):
+    def potongan_awal(self, harga, jumlah, nilai):
+        return harga * jumlah * min(nilai, 100) / 100
+
+
+class PromoPotongan(Promo):
+    def potongan_awal(self, harga, jumlah, nilai):
+        return nilai * jumlah
+
+
+JENIS_PROMO = {"Diskon (%)": PromoDiskon, "Potongan (Rp)/item": PromoPotongan}
+
+
+def nilai_setara(promo, harga, jumlah, target):
+    """SciPy: nilai promo terkecil agar total potongannya menyamai target."""
+    atas = 100.0 if isinstance(promo, PromoDiskon) else float(harga.max())
+
+    def f(v):
+        return promo.potongan(harga, jumlah, v).sum() - target + 0.5
+
+    return brentq(f, 0.0, atas) if f(atas) >= 0 else None
+
+
+st.set_page_config(page_title="Pembanding Skema Promo", layout="wide")
+st.title("🏷️ Pembanding Skema Promo")
+st.write("Dua voucher, hanya boleh pakai satu. Lihat mana yang lebih murah dan **kenapa**.")
+db = Database()
+
+# ---------- CRUD daftar belanja ----------
+with st.sidebar:
+    st.header("Daftar belanja")
+    baru = st.text_input("Nama daftar baru").strip()
+    if st.button("Buat daftar") and baru:
+        try:
+            db.jalankan("INSERT INTO daftar(nama) VALUES(?)", (baru,))
+            st.rerun()
+        except sqlite3.IntegrityError:
+            st.warning("Nama sudah dipakai.")
+    daftar = db.baca("SELECT * FROM daftar ORDER BY id")
+    if daftar.empty:
+        st.stop()
+    nama_daftar = dict(zip(daftar.id.tolist(), daftar.nama))
+    did = st.selectbox("Pilih daftar", list(nama_daftar), format_func=nama_daftar.get)
+    ubah = st.text_input("Ganti nama", nama_daftar[did], key=f"ubah{did}").strip()
+    if st.button("Simpan nama") and ubah:
+        try:
+            db.jalankan("UPDATE daftar SET nama=? WHERE id=?", (ubah, did))
+            st.rerun()
+        except sqlite3.IntegrityError:
+            st.warning("Nama sudah dipakai.")
+    if st.button("Hapus daftar ini"):
+        db.jalankan("DELETE FROM daftar WHERE id=?", (did,))
+        st.rerun()
+
+# ---------- CRUD barang ----------
+st.subheader("📦 Barang")
+st.caption("Tambah di baris kosong, ubah langsung di tabel, hapus dengan mencentang baris. Lalu klik Simpan.")
+awal = db.baca("SELECT nama, harga, jumlah FROM barang WHERE daftar_id=? ORDER BY id", (did,))
+awal = awal.astype({"nama": "object", "harga": "float", "jumlah": "int"})
+edit = st.data_editor(
+    awal, num_rows="dynamic", hide_index=True, key=f"editor{did}",
+    column_config={
+        "nama": st.column_config.TextColumn("Nama barang", required=True),
+        "harga": st.column_config.NumberColumn("Harga satuan (Rp)", min_value=0, required=True),
+        "jumlah": st.column_config.NumberColumn("Jumlah", min_value=1, step=1, default=1, required=True),
+    })
+df = edit.dropna()
+df = df[df.nama.astype(str).str.strip() != ""]
+if st.button("Simpan barang", type="primary"):
+    db.simpan_barang(did, df)
+    del st.session_state[f"editor{did}"]
+    st.rerun()
+if df.empty:
+    st.info("Tambahkan barang untuk mulai membandingkan.")
     st.stop()
 
-h1, h2, h3, h4, h5 = st.columns([3, 2, 1.2, 2, 0.8])
-h1.caption("Nama barang")
-h2.caption("Harga satuan (Rp)")
-h3.caption("Jumlah")
-h4.caption("Subtotal")
+# ---------- Pengaturan promo ----------
+promo = {}
+for kolom, kode, idx, maks_awal in zip(st.columns(2), "AB", (0, 1), (50000.0, 0.0)):
+    with kolom:
+        st.subheader(f"Promo {kode}")
+        jenis = st.selectbox("Jenis", list(JENIS_PROMO), index=idx, key=f"jenis{kode}")
+        persen = jenis == "Diskon (%)"
+        nilai = st.number_input("Nilai", min_value=0.0, value=40.0 if persen else 25000.0,
+                                step=1.0 if persen else 5000.0, key=f"nilai{kode}{persen}")
+        maks = st.number_input("Maks. potongan per barang (0 = tanpa batas)", min_value=0.0,
+                               value=maks_awal, step=5000.0, key=f"maks{kode}")
+        promo[kode] = JENIS_PROMO[jenis](nilai, maks)
 
-for idx, item in enumerate(st.session_state.daftar_barang):
-    k1, k2, k3, k4, k5 = st.columns([3, 2, 1.2, 2, 0.8])
-    with k1:
-        nama_edit = st.text_input("Nama", value=item["nama"], key=f"nama_{item['id']}", label_visibility="collapsed")
-    with k2:
-        harga_edit = st.number_input(
-            "Harga", min_value=0.0, value=float(item["harga"]), step=5000.0, key=f"harga_{item['id']}", label_visibility="collapsed"
-        )
-    with k3:
-        jumlah_edit = st.number_input(
-            "Jumlah", min_value=1, value=int(item["jumlah"]), step=1, key=f"jumlah_{item['id']}", label_visibility="collapsed"
-        )
-    with k4:
-        st.markdown(f"**{rupiah(harga_edit * jumlah_edit)}**")
-    with k5:
-        if st.button("🗑️", key=f"hapus_{item['id']}", help="Hapus barang"):
-            st.session_state.daftar_barang.pop(idx)
-            st.rerun()
+# ---------- Perhitungan (NumPy) ----------
+harga = df.harga.to_numpy(dtype=float)
+jumlah = df.jumlah.to_numpy(dtype=float)
+subtotal = harga * jumlah
+pot = {k: p.potongan(harga, jumlah) for k, p in promo.items()}
+total = {k: float(subtotal.sum() - v.sum()) for k, v in pot.items()}
 
-    st.session_state.daftar_barang[idx].update({"nama": nama_edit, "harga": harga_edit, "jumlah": jumlah_edit})
-
-if st.button("Kosongkan Semua Barang"):
-    st.session_state.daftar_barang = []
-    st.rerun()
-
-st.divider()
-
-
-st.subheader("⚙️ Atur Promo A dan Promo B")
-kol_a, kol_b = st.columns(2)
-
-with kol_a:
-    st.markdown("### Promo A")
-    jenis_a = st.selectbox("Jenis promo A", JENIS_PROMO, key="jenis_a")
-    nilai_a = st.number_input("Nilai promo A", min_value=0.0, value=40.0, step=1.0 if jenis_a == "Diskon (%)" else 5000.0, key="nilai_a")
-    maks_a = st.number_input("Maks. potongan per barang (Rp, 0 = tanpa batas)", min_value=0.0, value=50000.0, step=5000.0, key="maks_a")
-    if jenis_a == "Diskon (%)" and nilai_a > 100:
-        st.warning("Diskon di atas 100% dianggap 100%.")
-
-with kol_b:
-    st.markdown("### Promo B")
-    jenis_b = st.selectbox("Jenis promo B", JENIS_PROMO, index=1, key="jenis_b")
-    nilai_b = st.number_input("Nilai promo B", min_value=0.0, value=25000.0, step=1.0 if jenis_b == "Diskon (%)" else 5000.0, key="nilai_b")
-    maks_b = st.number_input("Maks. potongan per barang (Rp, 0 = tanpa batas)", min_value=0.0, value=0.0, step=5000.0, key="maks_b")
-    if jenis_b == "Diskon (%)" and nilai_b > 100:
-        st.warning("Diskon di atas 100% dianggap 100%.")
-
-
-items = st.session_state.daftar_barang
-A = hitung_promo(items, jenis_a, nilai_a, maks_a)
-B = hitung_promo(items, jenis_b, nilai_b, maks_b)
-
-rows = []
-for it in items:
-    sub = it["harga"] * it["jumlah"]
-    pot_a = hitung_potongan_item(it["harga"], it["jumlah"], jenis_a, nilai_a, maks_a)
-    pot_b = hitung_potongan_item(it["harga"], it["jumlah"], jenis_b, nilai_b, maks_b)
-    rows.append(
-        {
-            "Barang": it["nama"],
-            "Harga Satuan": rupiah(it["harga"]),
-            "Jumlah": it["jumlah"],
-            "Subtotal": rupiah(sub),
-            "Potongan A": rupiah(pot_a),
-            "Net A": rupiah(sub - pot_a),
-            "Potongan B": rupiah(pot_b),
-            "Net B": rupiah(sub - pot_b),
-        }
-    )
-
-st.divider()
-
-
-st.subheader("📊 Hasil Perbandingan")
+st.subheader("📊 Hasil")
 m1, m2, m3 = st.columns(3)
-m1.metric("Subtotal Belanja", rupiah(A["subtotal"]))
-m2.metric("Total Bayar dengan Promo A", rupiah(A["total"]), f"Hemat {rupiah(A['potongan'])}")
-m3.metric("Total Bayar dengan Promo B", rupiah(B["total"]), f"Hemat {rupiah(B['potongan'])}")
+m1.metric("Subtotal", rupiah(subtotal.sum()))
+for m, k in ((m2, "A"), (m3, "B")):
+    m.metric(f"Total bayar Promo {k}", rupiah(total[k]), f"Hemat {rupiah(pot[k].sum())}")
 
-selisih_total = A["total"] - B["total"]
-if abs(selisih_total) < 0.5:
-    st.info("⚖️ **Kedua promo menghasilkan total bayar yang sama.**")
+selisih = total["A"] - total["B"]
+if abs(selisih) < 0.5:
+    hasil = "Seri"
+    st.info("Kedua promo menghasilkan total bayar yang sama.")
 else:
-    menang = "A" if selisih_total < 0 else "B"
-    kalah = "B" if menang == "A" else "A"
-    st.success(f"✅ **Promo {menang} lebih hemat {rupiah(abs(selisih_total))}.**")
+    menang, kalah = ("A", "B") if selisih < 0 else ("B", "A")
+    hasil = f"Promo {menang} lebih hemat {rupiah(abs(selisih))}"
+    st.success(f"✅ {hasil}")
+    st.markdown(f"- Potongan Promo {menang} {rupiah(pot[menang].sum())}, "
+                f"Promo {kalah} {rupiah(pot[kalah].sum())}.")
+    v = nilai_setara(promo[kalah], harga, jumlah, pot[menang].sum())
+    if v is None:
+        st.markdown(f"- Dengan batas sekarang, Promo {kalah} tidak bisa menyamai Promo {menang}.")
+    else:
+        teks = f"{v:.1f}%" if isinstance(promo[kalah], PromoDiskon) else f"{rupiah(v)} per item"
+        st.markdown(f"- Agar menyamai, nilai Promo {kalah} harus sekitar **{teks}**.")
 
-    data = {"A": A, "B": B}
-    alasan = [
-        f"Promo {menang} memberi potongan {rupiah(data[menang]['potongan'])}, "
-        f"sedangkan Promo {kalah} memberi {rupiah(data[kalah]['potongan'])}."
-    ]
+for k, p in promo.items():
+    bebas = p.potongan(harga, jumlah, pakai_batas=False)
+    kena = int(np.sum(bebas - pot[k] > 0.5))
+    if kena:
+        st.markdown(f"- Promo {k} terkena batas pada {kena} barang, "
+                    f"kehilangan potongan {rupiah(np.sum(bebas - pot[k]))}.")
 
-    for kode in ("A", "B"):
-        hilang = data[kode]["potongan_tanpa_batas"] - data[kode]["potongan"]
-        if hilang > 0.5:
-            alasan.append(
-                f"Promo {kode} terkena batas maksimal pada {data[kode]['jumlah_terbatas']} barang, "
-                f"sehingga kehilangan potongan {rupiah(hilang)}."
-            )
+rincian = pd.DataFrame({
+    "Barang": df.nama.to_numpy(), "Harga": harga, "Jumlah": jumlah.astype(int),
+    "Subtotal": subtotal, "Potongan A": pot["A"], "Net A": subtotal - pot["A"],
+    "Potongan B": pot["B"], "Net B": subtotal - pot["B"]})
+st.dataframe(rincian, hide_index=True)
+st.download_button("⬇️ Unduh CSV", rincian.to_csv(index=False), "perbandingan_promo.csv", "text/csv")
 
-    st.markdown("**💡 Kenapa hasilnya begitu?**")
-    for teks in alasan:
-        st.markdown(f"- {teks}")
-
-
-st.subheader("🧾 Rincian Per Barang")
-df_rincian = pd.DataFrame(rows)
-st.dataframe(df_rincian, use_container_width=True, hide_index=True)
-
-csv_data = df_rincian.to_csv(index=False).encode("utf-8")
-st.download_button(
-    label="⬇️ Unduh Rincian (CSV)",
-    data=csv_data,
-    file_name="perbandingan_promo.csv",
-    mime="text/csv",
-)
+# ---------- Riwayat ----------
+st.subheader("🕘 Riwayat")
+if st.button("Simpan hasil ke riwayat"):
+    db.jalankan("INSERT INTO riwayat(daftar_id,total_a,total_b,hasil) VALUES(?,?,?,?)",
+                (did, total["A"], total["B"], hasil))
+riwayat = db.baca("""SELECT r.id, d.nama AS daftar, r.waktu, r.total_a, r.total_b, r.hasil
+                     FROM riwayat r JOIN daftar d ON d.id = r.daftar_id ORDER BY r.id DESC""")
+st.dataframe(riwayat, hide_index=True)
+if not riwayat.empty:
+    hapus = st.selectbox("ID riwayat", riwayat.id.tolist())
+    if st.button("Hapus riwayat"):
+        db.jalankan("DELETE FROM riwayat WHERE id=?", (hapus,))
+        st.rerun()
